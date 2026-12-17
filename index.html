@@ -122,16 +122,39 @@ button.hidden{display:none}
 #divider:focus{outline:2px solid #777;outline-offset:-2px}
 
 #pdfPane{
-  overflow:auto;
+  overflow:hidden;
   display:none;
-  align-items:center;
-  justify-content:center;
-  padding:10px;
+  flex-direction:column;
 }
 #layout.pdf-mode #pdfPane{display:flex}
+#pdfZoomBar{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex:0 0 auto;
+  padding:6px 10px;
+  background:#202020;
+  border-bottom:1px solid #383838;
+  font:13px system-ui,sans-serif;
+  color:#ddd;
+}
+#pdfZoomBar button{padding:4px 9px;min-height:30px}
+#pdfZoomBar button:disabled{opacity:.45;cursor:default}
+#pdfZoomValue{min-width:42px;text-align:center;font-variant-numeric:tabular-nums}
+#pdfZoomHint{margin-left:auto;color:#aaa;font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#pdfScroll{
+  flex:1 1 auto;
+  min-width:0;
+  min-height:0;
+  overflow:auto;
+  display:flex;
+  padding:10px;
+  overscroll-behavior:contain;
+}
 #pdfPageWrap{
   position:relative;
   flex:0 0 auto;
+  margin:auto;
   background:#fff;
   box-shadow:0 2px 16px rgba(0,0,0,.42);
 }
@@ -334,7 +357,9 @@ kbd{
     grid-template-columns:1fr;
     grid-template-areas:"reader";
   }
+  #layout.pdf-mode{grid-template-columns:1fr!important}
   #pdfPane,#divider{display:none!important}
+  #layout.pdf-mode.pdf-only #pdfPane{display:flex!important}
   .optional{display:none}
 }
 
@@ -631,9 +656,18 @@ html.ipad-ui #noteEditor textarea{min-height:130px!important;font-size:17px!impo
   <div id="divider" role="separator" aria-orientation="vertical" aria-label="Resize panes" tabindex="0"></div>
 
   <section id="pdfPane">
-    <div id="pdfPageWrap">
-      <canvas id="pdfCanvas" aria-label="Original PDF page"></canvas>
-      <div id="pdfOverlay" aria-hidden="true"></div>
+    <div id="pdfZoomBar" aria-label="PDF zoom controls">
+      <button id="pdfZoomOut" aria-label="Zoom out" title="Zoom out">−</button>
+      <span id="pdfZoomValue">100%</span>
+      <button id="pdfZoomIn" aria-label="Zoom in" title="Zoom in">+</button>
+      <button id="pdfZoomFit" title="Fit page to pane">Fit</button>
+      <span id="pdfZoomHint">Wheel to zoom · Shift+wheel to scroll</span>
+    </div>
+    <div id="pdfScroll" tabindex="0" aria-label="Scrollable PDF page">
+      <div id="pdfPageWrap">
+        <canvas id="pdfCanvas" aria-label="Original PDF page"></canvas>
+        <div id="pdfOverlay" aria-hidden="true"></div>
+      </div>
     </div>
   </section>
 </div>
@@ -672,6 +706,11 @@ const pdfPane=document.getElementById('pdfPane');
 const pdfCanvas=document.getElementById('pdfCanvas');
 const pdfOverlay=document.getElementById('pdfOverlay');
 const pdfPageWrap=document.getElementById('pdfPageWrap');
+const pdfScroll=document.getElementById('pdfScroll');
+const pdfZoomIn=document.getElementById('pdfZoomIn');
+const pdfZoomOut=document.getElementById('pdfZoomOut');
+const pdfZoomFit=document.getElementById('pdfZoomFit');
+const pdfZoomValue=document.getElementById('pdfZoomValue');
 const readerPane=document.getElementById('readerPane');
 const readerContent=document.getElementById('readerContent');
 const empty=document.getElementById('empty');
@@ -699,6 +738,11 @@ let pdfDoc=null;
 let originalPdfBytes=null;
 let currentPdfViewport=null;
 let pdfRenderSerial=0;
+let pdfRenderTask=null;
+let renderedPdfPage=0;
+let pdfZoom=1;
+let pdfZoomTimer=null;
+const PDF_ZOOM_MIN=1, PDF_ZOOM_MAX=5;
 let currentPdfFileKey='';
 let pdfAnnotations=new Map();
 let leftPanePct=60;
@@ -1523,60 +1567,154 @@ function drawPdfHighlights(){
   for(const [cls,rects] of groups) addOverlayHighlights(rects,cls);
 }
 
-async function renderPdfPage(page){
-  if(!pdfDoc) return;
+function updatePdfZoomControls(){
+  pdfZoomValue.textContent=Math.round(pdfZoom*100)+'%';
+  pdfZoomOut.disabled=pdfZoom<=PDF_ZOOM_MIN;
+  pdfZoomIn.disabled=pdfZoom>=PDF_ZOOM_MAX;
+  pdfZoomFit.disabled=pdfZoom===1;
+}
 
+function stopPdfRendering(){
+  pdfRenderSerial++;
+  if(pdfRenderTask) pdfRenderTask.cancel();
+  clearTimeout(pdfZoomTimer);
+  pdfZoomTimer=null;
+}
+
+function pdfZoomAnchor(clientX,clientY){
+  if(renderedPdfPage!==currentPdfPage) return null;
+  const page=pdfPageWrap.getBoundingClientRect();
+  const port=pdfScroll.getBoundingClientRect();
+  if(!page.width || !page.height) return null;
+  const x=clientX ?? (port.left+port.width/2);
+  const y=clientY ?? (port.top+port.height/2);
+  const px=Math.max(page.left,Math.min(page.right,x));
+  const py=Math.max(page.top,Math.min(page.bottom,y));
+  return {
+    page:currentPdfPage,
+    x:(px-page.left)/page.width, y:(py-page.top)/page.height,
+    clientX:px, clientY:py
+  };
+}
+
+function restorePdfZoomAnchor(anchor){
+  if(!anchor || anchor.page!==currentPdfPage) return false;
+  const page=pdfPageWrap.getBoundingClientRect();
+  pdfScroll.scrollLeft+=page.left+anchor.x*page.width-anchor.clientX;
+  pdfScroll.scrollTop+=page.top+anchor.y*page.height-anchor.clientY;
+  return true;
+}
+
+function scrollPdfToFocus(){
+  if(!currentPdfViewport || renderedPdfPage!==currentPdfPage || !pdfScroll.clientWidth) return;
+  const rects=mergePdfRects(units[current]?._pdfRects||[]);
+  if(!rects.length) return;
+  const boxes=rects.map(r=>{
+    const v=currentPdfViewport.convertToViewportRectangle([r.xMin,r.yMin,r.xMax,r.yMax]);
+    return {left:Math.min(v[0],v[2]),right:Math.max(v[0],v[2]),
+      top:Math.min(v[1],v[3]),bottom:Math.max(v[1],v[3])};
+  });
+  const first=boxes[0];
+  const page=pdfPageWrap.getBoundingClientRect();
+  const port=pdfScroll.getBoundingClientRect();
+  const margin=Math.min(48,Math.max(12,port.height*.12));
+  const top=Math.min(...boxes.map(b=>b.top));
+  const bottom=Math.max(...boxes.map(b=>b.bottom));
+  // Follow the whole sentence vertically when it fits, otherwise its first line.
+  const y=bottom-top<=port.height-2*margin ? {start:top,end:bottom}
+    : {start:first.top,end:first.bottom};
+  const xMargin=Math.min(32,Math.max(8,port.width*.08));
+  const x=first.right-first.left<=port.width-2*xMargin
+    ? {start:first.left,end:first.right}
+    : {start:first.left,end:first.left+Math.min(24,port.width/3)};
+  function adjustment(start,end,portStart,portEnd,pad){
+    if(start<portStart+pad) return start-(portStart+pad);
+    if(end>portEnd-pad) return end-(portEnd-pad);
+    return 0;
+  }
+  pdfScroll.scrollLeft+=adjustment(page.left+x.start,page.left+x.end,port.left,port.right,xMargin);
+  pdfScroll.scrollTop+=adjustment(page.top+y.start,page.top+y.end,port.top,port.bottom,margin);
+}
+
+function setPdfZoom(value,anchor=null,defer=false){
+  if(mode!=='pdf' || !pdfDoc) return;
+  const next=Math.max(PDF_ZOOM_MIN,Math.min(PDF_ZOOM_MAX,value));
+  if(Math.abs(next-pdfZoom)<.001) return;
+  anchor=anchor||pdfZoomAnchor();
+  pdfZoom=next;
+  updatePdfZoomControls();
+  clearTimeout(pdfZoomTimer);
+  const render=()=>{
+    pdfZoomTimer=null;
+    if(pdfDoc && currentPdfPage) renderPdfPage(currentPdfPage,{anchor});
+  };
+  if(defer) pdfZoomTimer=setTimeout(render,70);
+  else render();
+}
+
+async function renderPdfPage(page,{anchor=null}={}){
+  if(!pdfDoc || !pdfScroll.clientWidth || !pdfScroll.clientHeight) return;
+  const doc=pdfDoc;
   const serial=++pdfRenderSerial;
-  const pg=await pdfDoc.getPage(page);
-  if(serial!==pdfRenderSerial) return;
+  const previous=pdfRenderTask;
+  if(previous){
+    previous.cancel();
+    try{ await previous.promise; }catch(_){}
+    if(pdfRenderTask===previous) pdfRenderTask=null;
+  }
+  const pg=await doc.getPage(page);
+  if(serial!==pdfRenderSerial || doc!==pdfDoc) return;
 
   const baseViewport=pg.getViewport({scale:1});
-
-  const availableW=Math.max(100,pdfPane.clientWidth-20);
-  const availableH=Math.max(100,pdfPane.clientHeight-20);
-  const scale=Math.max(
-    .1,
-    Math.min(
-      availableW/baseViewport.width,
-      availableH/baseViewport.height
-    )
-  );
-
-  const viewport=pg.getViewport({scale});
+  const availableW=Math.max(100,pdfScroll.clientWidth-20);
+  const availableH=Math.max(100,pdfScroll.clientHeight-20);
+  const fitScale=Math.max(.1,Math.min(
+    availableW/baseViewport.width,availableH/baseViewport.height));
+  const viewport=pg.getViewport({scale:fitScale*pdfZoom});
   currentPdfViewport=viewport;
+  renderedPdfPage=page;
 
-  const dpr=Math.max(1,window.devicePixelRatio||1);
-  pdfCanvas.width=Math.floor(viewport.width*dpr);
-  pdfCanvas.height=Math.floor(viewport.height*dpr);
+  // Cap the backing canvas size on high-DPI screens at large zoom levels.
+  const dpr=Math.max(.1,Math.min(window.devicePixelRatio||1,
+    8192/viewport.width,8192/viewport.height,
+    Math.sqrt(16000000/(viewport.width*viewport.height))));
+  pdfCanvas.width=Math.max(1,Math.floor(viewport.width*dpr));
+  pdfCanvas.height=Math.max(1,Math.floor(viewport.height*dpr));
   pdfCanvas.style.width=viewport.width+'px';
   pdfCanvas.style.height=viewport.height+'px';
-
   pdfPageWrap.style.width=viewport.width+'px';
   pdfPageWrap.style.height=viewport.height+'px';
   pdfOverlay.style.width=viewport.width+'px';
   pdfOverlay.style.height=viewport.height+'px';
 
-  const ctx=pdfCanvas.getContext('2d',{alpha:false});
-  const transform=dpr!==1?[dpr,0,0,dpr,0,0]:null;
-
-  await pg.render({
-    canvasContext:ctx,
-    viewport,
-    transform
-  }).promise;
-
-  if(serial!==pdfRenderSerial) return;
+  if(!restorePdfZoomAnchor(anchor)) scrollPdfToFocus();
   drawPdfHighlights();
+  const ctx=pdfCanvas.getContext('2d',{alpha:false});
+  const task=pg.render({canvasContext:ctx,viewport,transform:[dpr,0,0,dpr,0,0]});
+  pdfRenderTask=task;
+  try{
+    await task.promise;
+  }catch(err){
+    if(err?.name!=='RenderingCancelledException') console.error(err);
+  }finally{
+    if(pdfRenderTask===task) pdfRenderTask=null;
+  }
+  if(serial===pdfRenderSerial) drawPdfHighlights();
 }
 
 function syncPdf(page){
   if(!pdfDoc) return;
-
-  if(page!==currentPdfPage){
+  const pendingZoom=pdfZoomTimer!==null;
+  if(pendingZoom){
+    clearTimeout(pdfZoomTimer);
+    pdfZoomTimer=null;
+  }
+  if(page!==currentPdfPage || pendingZoom){
     currentPdfPage=page;
     renderPdfPage(page);
   }else{
     drawPdfHighlights();
+    scrollPdfToFocus();
   }
 }
 
@@ -2194,6 +2332,13 @@ function cleanLinesToBlocks(lines,repeatedEdgeLines){
 }
 
 async function openPdf(file,sourceFile=file){
+  stopPdfRendering();
+  pdfDoc=null;
+  currentPdfPage=0;
+  pdfZoom=1;
+  renderedPdfPage=0;
+  currentPdfViewport=null;
+  updatePdfZoomControls();
   mode='pdf';
   currentFileName=sourceFile.name;
   clearRangeSelection();
@@ -2275,6 +2420,8 @@ async function openPdf(file,sourceFile=file){
 }
 
 async function openTextFile(file){
+  stopPdfRendering();
+  renderedPdfPage=0;
   mode='text';
   currentFileName=file.name;
   empty.style.display='none';
@@ -2425,6 +2572,22 @@ function updateFullscreenButton(){
 }
 
 document.addEventListener('fullscreenchange',updateFullscreenButton);
+
+pdfZoomIn.addEventListener('click',()=>setPdfZoom(pdfZoom*1.25));
+pdfZoomOut.addEventListener('click',()=>setPdfZoom(pdfZoom/1.25));
+pdfZoomFit.addEventListener('click',()=>setPdfZoom(1));
+pdfScroll.addEventListener('wheel',e=>{
+  if(mode!=='pdf' || !pdfDoc || !e.deltaY || e.ctrlKey) return;
+  const delta=e.deltaY*(e.deltaMode===1 ? 16 : e.deltaMode===2 ? pdfScroll.clientHeight : 1);
+  e.preventDefault();
+  if(e.shiftKey){
+    pdfScroll.scrollTop+=delta;
+    return;
+  }
+  const factor=Math.exp(-Math.max(-180,Math.min(180,delta))*.0025);
+  setPdfZoom(pdfZoom*factor,pdfZoomAnchor(e.clientX,e.clientY),true);
+},{passive:false});
+updatePdfZoomControls();
 
 exportPdfBtn.addEventListener('click',exportAnnotatedPdf);
 deleteAnnotationBtn.addEventListener('click',deleteCurrentAnnotation);
