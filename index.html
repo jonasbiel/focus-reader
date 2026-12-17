@@ -148,37 +148,26 @@ button.hidden{display:none}
 }
 .pdf-source-highlight{
   position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
   pointer-events:none;
-  border-radius:0;
+  fill:none;
 }
-
-/* Uniform fills keep the text visible while giving each line a clear edge. */
 .pdf-source-highlight.current{
-  background:rgba(85,145,255,.27);
+  fill:rgba(85,145,255,.27);
 }
-
 .pdf-source-highlight.annotation-highlight-yellow{
-  background:rgba(255,225,65,.46);
+  fill:rgba(255,225,65,.46);
 }
-
 .pdf-source-highlight.current.annotation-highlight-yellow{
-  background:rgba(255,215,45,.56);
-}
-
-.pdf-source-highlight.annotation-underline-red{
-  background:none;
-}
-.pdf-source-highlight.annotation-underline-red::after{
-  content:"";
-  position:absolute;
-  left:2px;
-  right:2px;
-  bottom:0;
-  height:2px;
-  background:rgba(210,35,35,.92);
+  fill:rgba(255,215,45,.56);
 }
 .pdf-source-highlight.current.annotation-underline-red{
-  background:rgba(85,145,255,.18);
+  fill:rgba(85,145,255,.18);
+}
+.pdf-source-underline{
+  fill:rgba(210,35,35,.92);
 }
 
 
@@ -966,12 +955,14 @@ function piecesWithRanges(text,pieces){
 function rectsForTextRange(block,start,end){
   if(!Array.isArray(block.ranges)) return [];
   const rects=[];
-
   for(const r of block.ranges){
-    if(r.end<=start || r.start>=end) continue;
-    if(r.rect) rects.push(r.rect);
+    if(r.end<=start || r.start>=end || !r.rect) continue;
+    // A sentence can end inside a PDF text token. Clip that token to the
+    // selected characters instead of including its entire bounding box.
+    const from=Math.max(0,start-r.start);
+    const to=Math.min(r.end-r.start,end-r.start);
+    rects.push(slicePdfWordRect(r,from,to));
   }
-
   return rects;
 }
 
@@ -1400,82 +1391,100 @@ async function exportAnnotatedPdf(){
   }
 }
 
-function addOverlayRect(rect,className){
-  if(!currentPdfViewport || !rect) return;
-
-  const vr=currentPdfViewport.convertToViewportRectangle([
-    rect.xMin,rect.yMin,rect.xMax,rect.yMax
-  ]);
-
-  let left=Math.min(vr[0],vr[2]);
-  let top=Math.min(vr[1],vr[3]);
-  let width=Math.abs(vr[2]-vr[0]);
-  let height=Math.abs(vr[3]-vr[1]);
-
-  // PDF font boxes are often slightly taller than the visible glyphs.
-  // Inset vertically and pad horizontally just a touch for a natural highlight.
-  const vInset=Math.min(2,height*0.10);
-  top+=vInset;
-
-  // Keep the top close to the glyphs but let the highlight extend slightly
-  // below the text baseline for a more natural marker-like appearance.
-  const downwardExtension=Math.min(4,Math.max(1.5,height*.16));
-  height=Math.max(1,height-vInset+downwardExtension);
-
-  // Add a small, even margin around the first and last glyphs.
-  const hPad=Math.min(5,Math.max(2,height*.22));
-  left-=hPad;
-  width+=2*hPad;
-
-  // Skip obviously broken boxes.
-  if(!Number.isFinite(left+top+width+height) || width<1 || height<1) return;
-
-  const div=document.createElement('div');
-  div.className=`pdf-source-highlight ${className}`;
-  div.style.left=left+'px';
-  div.style.top=top+'px';
-  div.style.width=width+'px';
-  div.style.height=height+'px';
-  pdfOverlay.appendChild(div);
-}
-
-
+// Group word boxes into lines, allowing for justified spacing while keeping
+// large gaps (such as column gutters) separate. Also used for PDF export.
 function mergePdfRects(rects){
-  if(!rects.length) return [];
-
-  const sorted=[...rects].sort((a,b)=>{
-    const dy=(b.yMin||0)-(a.yMin||0);
-    if(Math.abs(dy)>2) return dy;
-    return (a.xMin||0)-(b.xMin||0);
-  });
-
-  const merged=[];
-
-  for(const r of sorted){
-    if(!merged.length){
-      merged.push({...r});
-      continue;
-    }
-
-    const last=merged[merged.length-1];
-    const sameLine=
-      Math.abs((last.yMin||0)-(r.yMin||0)) <= Math.max(2,((last.yMax-last.yMin)+(r.yMax-r.yMin))/4);
-
-    const gap=(r.xMin||0)-(last.xMax||0);
-    const lineHeight=Math.max(1,last.yMax-last.yMin,r.yMax-r.yMin);
-    const closeEnough=gap <= lineHeight*0.65;
-
-    if(sameLine && closeEnough){
-      last.xMin=Math.min(last.xMin,r.xMin);
-      last.xMax=Math.max(last.xMax,r.xMax);
-      last.yMin=Math.min(last.yMin,r.yMin);
-      last.yMax=Math.max(last.yMax,r.yMax);
+  const valid=rects.filter(r=>r &&
+    [r.xMin,r.yMin,r.xMax,r.yMax].every(Number.isFinite) &&
+    r.xMax>r.xMin && r.yMax>r.yMin);
+  const rows=[];
+  for(const r of [...valid].sort((a,b)=>b.yMin-a.yMin)){
+    const h=r.yMax-r.yMin;
+    const row=rows.find(line=>
+      Math.abs(line.baseline-r.yMin)<=Math.max(2,Math.min(line.height,h)*.35));
+    if(row){
+      row.rects.push(r);
+      row.height=Math.min(row.height,h);
     }else{
-      merged.push({...r});
+      rows.push({baseline:r.yMin,height:h,rects:[r]});
     }
   }
-
+  const merged=[];
+  for(const row of rows){
+    let last=null;
+    for(const r of row.rects.sort((a,b)=>a.xMin-b.xMin)){
+      const gap=last ? r.xMin-last.xMax : Infinity;
+      const height=last ? Math.max(last.yMax-last.yMin,r.yMax-r.yMin) : 0;
+      if(last && gap<=Math.max(8,height*1.75)){
+        last.xMin=Math.min(last.xMin,r.xMin);
+        last.xMax=Math.max(last.xMax,r.xMax);
+        last.yMin=Math.min(last.yMin,r.yMin);
+        last.yMax=Math.max(last.yMax,r.yMax);
+      }else{
+        last={xMin:r.xMin,yMin:r.yMin,xMax:r.xMax,yMax:r.yMax};
+        merged.push(last);
+      }
+    }
+  }
   return merged;
+}
+
+// Build one filled SVG path per highlight. Overlapping rectangles in the
+// same path are painted once, keeping the connecting areas the same shade.
+function addOverlayHighlights(rects,className){
+  if(!currentPdfViewport) return;
+  const boxes=[];
+  for(const r of mergePdfRects(rects)){
+    const v=currentPdfViewport.convertToViewportRectangle(
+      [r.xMin,r.yMin,r.xMax,r.yMax]);
+    const left=Math.min(v[0],v[2]), right=Math.max(v[0],v[2]);
+    const top=Math.min(v[1],v[3]), bottom=Math.max(v[1],v[3]);
+    const h=bottom-top;
+    if(!Number.isFinite(left+right+top+bottom) || right<=left || h<1) continue;
+    boxes.push({left,right,top,bottom:bottom+h*.08});
+  }
+  if(!boxes.length) return;
+  boxes.sort((a,b)=>a.top-b.top || a.left-b.left);
+  const rectangle=(l,t,r,b)=>`M ${l} ${t} H ${r} V ${b} H ${l} Z`;
+  const shapes=boxes.map(b=>rectangle(b.left,b.top,b.right,b.bottom));
+  const rows=[];
+  for(const box of boxes){
+    const h=box.bottom-box.top;
+    const row=rows[rows.length-1];
+    if(row && Math.abs(row.top-box.top)<=Math.max(2,Math.min(row.height,h)*.35)){
+      row.boxes.push(box);
+      row.height=Math.min(row.height,h);
+    }else{
+      rows.push({top:box.top,height:h,boxes:[box]});
+    }
+  }
+  for(let i=1;i<rows.length;i++){
+    for(const a of rows[i-1].boxes){
+      for(const b of rows[i].boxes){
+        const gap=b.top-a.bottom;
+        const height=Math.max(a.bottom-a.top,b.bottom-b.top);
+        const left=Math.max(a.left,b.left), right=Math.min(a.right,b.right);
+        if(gap>0 && gap<=height*1.65 && right>left){
+          shapes.push(rectangle(left,a.bottom-.5,right,b.top+.5));
+        }
+      }
+    }
+  }
+  const ns='http://www.w3.org/2000/svg';
+  const svg=document.createElementNS(ns,'svg');
+  svg.setAttribute('class',`pdf-source-highlight ${className}`);
+  svg.setAttribute('aria-hidden','true');
+  const fill=document.createElementNS(ns,'path');
+  fill.setAttribute('d',shapes.join(' '));
+  svg.appendChild(fill);
+  if(className.includes('annotation-underline-red')){
+    const underline=document.createElementNS(ns,'path');
+    underline.setAttribute('class','pdf-source-underline');
+    underline.setAttribute('d',boxes.map(b=>
+      rectangle(b.left,b.bottom-2,b.right,b.bottom)).join(' '));
+    svg.appendChild(underline);
+  }
+  pdfOverlay.appendChild(svg);
 }
 
 function annotationClass(annotation){
@@ -1492,35 +1501,26 @@ function annotationClass(annotation){
 function drawPdfHighlights(){
   pdfOverlay.innerHTML='';
   if(mode!=='pdf' || !currentPdfViewport || !units.length) return;
-
-  const currentEl=units[current];
-  const page=Number(currentEl?.dataset.page||0);
+  const page=Number(units[current]?.dataset.page||0);
   if(page!==currentPdfPage) return;
 
-  // Draw all persistent annotations on the visible page.
+  // Draw each annotation once, with the current selection on top.
+  const selected=new Set(selectedUnits());
   for(const el of units){
+    if(Number(el.dataset.page||0)!==page || selected.has(el)) continue;
+    const annotation=getPdfAnnotation(el);
+    if(annotation) addOverlayHighlights(el._pdfRects||[],annotationClass(annotation));
+  }
+
+  const groups=new Map();
+  for(const el of selected){
     if(Number(el.dataset.page||0)!==page) continue;
-
     const annotation=getPdfAnnotation(el);
-    if(!annotation) continue;
-
-    const cls=annotationClass(annotation);
-    for(const rect of mergePdfRects(el._pdfRects||[])){
-      addOverlayRect(rect,cls);
-    }
+    const cls=annotation ? `current ${annotationClass(annotation)}` : 'current';
+    if(!groups.has(cls)) groups.set(cls,[]);
+    groups.get(cls).push(...(el._pdfRects||[]));
   }
-
-  // Draw the current focus/range selection on top.
-  for(const el of selectedUnits()){
-    if(Number(el?.dataset.page||0)!==page) continue;
-    const annotation=getPdfAnnotation(el);
-    const cls=annotation
-      ? `current ${annotationClass(annotation)}`
-      : 'current';
-    for(const rect of mergePdfRects(el?._pdfRects||[])){
-      addOverlayRect(rect,cls);
-    }
-  }
+  for(const [cls,rects] of groups) addOverlayHighlights(rects,cls);
 }
 
 async function renderPdfPage(page){
@@ -1639,10 +1639,12 @@ async function ensurePdfJs(){
 }
 
 
-function extractPageLines(items,skipColumnDetection=false){
+function extractPageLines(items,skipColumnDetection=false,styles={}){
   let usable=items
     .filter(x=>typeof x.str==='string' && x.str.trim())
     .map(x=>{
+      // Recursive column extraction already receives normalized items.
+      if(Number.isFinite(x.x) && Number.isFinite(x.y)) return x;
       const tr=x.transform||[1,0,0,1,0,0];
       const angle=Math.atan2(tr[1]||0,tr[0]||1)*180/Math.PI;
       return {
@@ -1652,6 +1654,8 @@ function extractPageLines(items,skipColumnDetection=false){
         h:Math.abs(x.height||tr[3]||10),
         w:Math.abs(x.width||0),
         fontName:x.fontName||'',
+        fontFamily:styles[x.fontName]?.fontFamily || 'serif',
+        rtl:x.dir==='rtl',
         angle
       };
     });
@@ -1783,37 +1787,52 @@ function extractPageLines(items,skipColumnDetection=false){
     return t && !watermarkPattern.test(t);
   });
 }
+// Match the PDF text item's total width while estimating individual glyph
+// advances with the font family supplied by PDF.js.
+let pdfMeasureContext=null;
+function pdfTextWidth(text,family='serif'){
+  if(!pdfMeasureContext){
+    pdfMeasureContext=document.createElement('canvas').getContext('2d');
+  }
+  if(!pdfMeasureContext) return text.length;
+  pdfMeasureContext.font=`100px ${family}`;
+  return pdfMeasureContext.measureText(text).width;
+}
+
+function slicePdfWordRect(range,from,to){
+  const r=range.rect;
+  if(!range.text || (from<=0 && to>=range.text.length)) return r;
+  const text=range.text;
+  const total=pdfTextWidth(text,range.fontFamily) || 1;
+  const a=pdfTextWidth(text.slice(0,from),range.fontFamily)/total;
+  const b=pdfTextWidth(text.slice(0,to),range.fontFamily)/total;
+  const width=r.xMax-r.xMin;
+  return range.rtl
+    ? {...r,xMin:r.xMax-width*b,xMax:r.xMax-width*a}
+    : {...r,xMin:r.xMin+width*a,xMax:r.xMin+width*b};
+}
+
 function fragmentPieces(item){
   const raw=item.str || '';
-  const pieces=[];
   const matches=[...raw.matchAll(/\S+/g)];
-
-  if(!matches.length) return pieces;
-
-  const totalChars=Math.max(1,raw.length);
+  if(!matches.length) return [];
   const itemWidth=Math.max(0,item.w||0);
-
+  const family=item.fontFamily || 'serif';
+  const wholeItem=matches.length===1 && matches[0].index===0 && matches[0][0].length===raw.length;
+  const total=wholeItem ? 1 : (pdfTextWidth(raw,family) || 1);
+  const pieces=[];
   for(const m of matches){
-    const token=m[0];
-    const charStart=m.index;
-    const charEnd=charStart+token.length;
-
-    // Approximate the token's horizontal position within this PDF.js text item.
-    // This is substantially more precise than using the whole line rectangle.
-    const xMin=item.x + itemWidth*(charStart/totalChars);
-    const xMax=item.x + itemWidth*(charEnd/totalChars);
-
-    // PDF.js transform[5] is the text baseline. Glyphs extend upward in PDF
-    // coordinates, so the correct box is y .. y+height (not y-height .. y).
-    const yMin=item.y;
-    const yMax=item.y + Math.max(1,item.h||10);
-
+    const token=m[0], start=m.index, end=start+token.length;
+    const a=wholeItem ? 0 : pdfTextWidth(raw.slice(0,start),family)/total;
+    const b=wholeItem ? 1 : pdfTextWidth(raw.slice(0,end),family)/total;
+    const xMin=item.rtl ? item.x+itemWidth*(1-b) : item.x+itemWidth*a;
+    const xMax=item.rtl ? item.x+itemWidth*(1-a) : item.x+itemWidth*b;
+    const yMin=item.y, yMax=item.y+Math.max(1,item.h||10);
     pieces.push({
-      text:token,
+      text:token, fontFamily:family, rtl:item.rtl,
       rect:{xMin,yMin,xMax,yMax}
     });
   }
-
   return pieces;
 }
 
@@ -1876,6 +1895,9 @@ function buildLine(items){
         start:itemStart+localStart,
         end:itemStart+localEnd,
         rect:piece.rect,
+        text:piece.text,
+        fontFamily:piece.fontFamily,
+        rtl:piece.rtl,
         _item:item,
         _localEnd:localEnd
       });
@@ -1907,7 +1929,10 @@ function buildLine(items){
     normalizedRanges.push({
       start:pos,
       end:pos+token.length,
-      rect:r.rect
+      rect:r.rect,
+      text:r.text,
+      fontFamily:r.fontFamily,
+      rtl:r.rtl
     });
     cursor=pos+token.length;
   }
@@ -2029,6 +2054,15 @@ function buildBodyBlock(sourceLines){
       joiner='';
     }else if(/[-‐‑]$/.test(text)){
       text=text.replace(/[-‐‑]\s*$/,'');
+      while(ranges.length && ranges[ranges.length-1].end>text.length){
+        const r=ranges[ranges.length-1];
+        if(r.start>=text.length){ ranges.pop(); continue; }
+        const keep=text.length-r.start;
+        r.rect=slicePdfWordRect(r,0,keep);
+        r.text=r.text?.slice(0,keep);
+        r.end=text.length;
+        break;
+      }
       removeHyphen=true;
       joiner='';
     }else{
@@ -2045,7 +2079,7 @@ function buildBodyBlock(sourceLines){
 
       // If a prior line-break hyphen was removed, offsets are already based on
       // the current text length, so no additional correction is required.
-      ranges.push({start,end,rect:r.rect});
+      ranges.push({...r,start,end});
     }
   }
 
@@ -2110,7 +2144,12 @@ function cleanLinesToBlocks(lines,repeatedEdgeLines){
       // The heading/body were fused in the source PDF, so both map to the
       // same physical line. This is approximate but still gives a useful
       // source location for highlighting.
-      const headingRanges=(line.ranges||[]).filter(r=>r.start<fused.heading.length);
+      const headingRanges=(line.ranges||[])
+        .filter(r=>r.start<fused.heading.length)
+        .map(r=>{
+          const keep=Math.min(r.end,fused.heading.length)-r.start;
+          return {...r,end:r.start+keep,rect:slicePdfWordRect(r,0,keep),text:r.text?.slice(0,keep)};
+        });
       blocks.push({
         type:'heading',
         text:fused.heading,
@@ -2123,11 +2162,16 @@ function cleanLinesToBlocks(lines,repeatedEdgeLines){
         text:fused.body,
         ranges:(line.ranges||[])
           .filter(r=>r.end>bodyStart)
-          .map(r=>({
-            start:Math.max(0,r.start-bodyStart),
-            end:Math.max(0,r.end-bodyStart),
-            rect:r.rect
-          }))
+          .map(r=>{
+            const from=Math.max(0,bodyStart-r.start);
+            return {
+              ...r,
+              start:Math.max(0,r.start-bodyStart),
+              end:Math.max(0,r.end-bodyStart),
+              rect:slicePdfWordRect(r,from,r.end-r.start),
+              text:r.text?.slice(from)
+            };
+          })
       }];
       continue;
     }
@@ -2187,7 +2231,7 @@ async function openPdf(file,sourceFile=file){
       statusEl.textContent=`Scanning page ${page}/${doc.numPages}…`;
       const pg=await doc.getPage(page);
       const tc=await pg.getTextContent();
-      const lines=extractPageLines(tc.items);
+      const lines=extractPageLines(tc.items,false,tc.styles);
       pageLines[page]=lines;
 
       const edgeCandidates=[
