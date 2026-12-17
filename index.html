@@ -2612,7 +2612,7 @@ viewModeBtn.addEventListener('click',()=>{
     :'↑/↓ line · Shift+↑/↓ select · ←/→ paragraph/page · H highlight · U underline · N note · D delete · F fullscreen';
   renderCurrent(false);
   current=Math.round(progress*Math.max(0,units.length-1));
-  focusCurrent(false);
+  focusCurrent(true);
 });
 
 openBtn.addEventListener('click',()=>fileInput.click());
