@@ -1477,6 +1477,8 @@ function mergePdfRects(rects){
 // same path are painted once, keeping the connecting areas the same shade.
 function addOverlayHighlights(rects,className){
   if(!currentPdfViewport) return;
+  // Screen-space padding stays the same at every PDF zoom level.
+  const padding=3;
   const boxes=[];
   for(const r of mergePdfRects(rects)){
     const v=currentPdfViewport.convertToViewportRectangle(
@@ -1485,7 +1487,11 @@ function addOverlayHighlights(rects,className){
     const top=Math.min(v[1],v[3]), bottom=Math.max(v[1],v[3]);
     const h=bottom-top;
     if(!Number.isFinite(left+right+top+bottom) || right<=left || h<1) continue;
-    boxes.push({left,right,top,bottom:bottom+h*.08});
+    boxes.push({
+      left:left-padding, right:right+padding,
+      top:top-padding, bottom:bottom+padding,
+      underlineLeft:left, underlineRight:right, underlineBottom:bottom+h*.08
+    });
   }
   if(!boxes.length) return;
   boxes.sort((a,b)=>a.top-b.top || a.left-b.left);
@@ -1525,7 +1531,7 @@ function addOverlayHighlights(rects,className){
     const underline=document.createElementNS(ns,'path');
     underline.setAttribute('class','pdf-source-underline');
     underline.setAttribute('d',boxes.map(b=>
-      rectangle(b.left,b.bottom-2,b.right,b.bottom)).join(' '));
+      rectangle(b.underlineLeft,b.underlineBottom-2,b.underlineRight,b.underlineBottom)).join(' '));
     svg.appendChild(underline);
   }
   pdfOverlay.appendChild(svg);
