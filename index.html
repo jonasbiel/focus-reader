@@ -149,65 +149,24 @@ button.hidden{display:none}
 .pdf-source-highlight{
   position:absolute;
   pointer-events:none;
-  border-radius:5px;
-  filter:blur(.15px);
+  border-radius:0;
 }
 
-/* Current source location: soft blue band with fading edges */
+/* Uniform fills keep the text visible while giving each line a clear edge. */
 .pdf-source-highlight.current{
-  background:
-    linear-gradient(
-      to right,
-      rgba(85,145,255,0) 0%,
-      rgba(85,145,255,.16) 5%,
-      rgba(85,145,255,.27) 14%,
-      rgba(85,145,255,.27) 86%,
-      rgba(85,145,255,.16) 95%,
-      rgba(85,145,255,0) 100%
-    );
-  box-shadow:
-    0 -3px 6px rgba(85,145,255,.07),
-    0  3px 6px rgba(85,145,255,.07);
+  background:rgba(85,145,255,.27);
 }
 
-/* Saved highlight: conventional yellow, also feathered rather than boxed */
 .pdf-source-highlight.annotation-highlight-yellow{
-  background:
-    linear-gradient(
-      to right,
-      rgba(255,225,65,0) 0%,
-      rgba(255,225,65,.26) 5%,
-      rgba(255,225,65,.46) 14%,
-      rgba(255,225,65,.46) 86%,
-      rgba(255,225,65,.26) 95%,
-      rgba(255,225,65,0) 100%
-    );
-  box-shadow:
-    0 -3px 6px rgba(255,225,65,.10),
-    0  3px 6px rgba(255,225,65,.10);
+  background:rgba(255,225,65,.46);
 }
 
-/* Current sentence when it is also permanently highlighted. */
 .pdf-source-highlight.current.annotation-highlight-yellow{
-  background:
-    linear-gradient(
-      to right,
-      rgba(255,215,45,0) 0%,
-      rgba(255,215,45,.32) 5%,
-      rgba(255,215,45,.56) 14%,
-      rgba(255,215,45,.56) 86%,
-      rgba(255,215,45,.32) 95%,
-      rgba(255,215,45,0) 100%
-    );
-  box-shadow:
-    0 -3px 7px rgba(255,215,45,.13),
-    0  3px 7px rgba(255,215,45,.13);
+  background:rgba(255,215,45,.56);
 }
 
 .pdf-source-highlight.annotation-underline-red{
   background:none;
-  border-radius:0;
-  box-shadow:none;
 }
 .pdf-source-highlight.annotation-underline-red::after{
   content:"";
@@ -217,19 +176,9 @@ button.hidden{display:none}
   bottom:0;
   height:2px;
   background:rgba(210,35,35,.92);
-  border-radius:2px;
 }
 .pdf-source-highlight.current.annotation-underline-red{
-  background:
-    linear-gradient(
-      to right,
-      rgba(85,145,255,0) 0%,
-      rgba(85,145,255,.10) 5%,
-      rgba(85,145,255,.18) 14%,
-      rgba(85,145,255,.18) 86%,
-      rgba(85,145,255,.10) 95%,
-      rgba(85,145,255,0) 100%
-    );
+  background:rgba(85,145,255,.18);
 }
 
 
@@ -1473,8 +1422,7 @@ function addOverlayRect(rect,className){
   const downwardExtension=Math.min(4,Math.max(1.5,height*.16));
   height=Math.max(1,height-vInset+downwardExtension);
 
-  // A little horizontal padding gives the edge gradient room to fade rather
-  // than ending exactly on the first/last glyph.
+  // Add a small, even margin around the first and last glyphs.
   const hPad=Math.min(5,Math.max(2,height*.22));
   left-=hPad;
   width+=2*hPad;

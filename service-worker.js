@@ -1,4 +1,4 @@
-const CACHE='focus-reader-ipad-v6';
+const CACHE='focus-reader-ipad-v7';
 const LOCAL=['./','./index.html','./book-import.js','./assets/NotoSans-Regular.ttf','./assets/NotoSans-Bold.ttf','./assets/NotoSansMath-Regular.ttf','./manifest.webmanifest','./icons/icon-180.png','./icons/icon-192.png','./icons/icon-512.png'];
 const LIBS=[
 'https://cdn.jsdelivr.net/npm/pdfjs-dist@5.4.149/build/pdf.min.mjs',
@@ -10,7 +10,7 @@ const LIBS=[
 self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(async c=>{
  await c.addAll(LOCAL); await Promise.allSettled(LIBS.map(u=>c.add(u))); return self.skipWaiting();
 })));
-self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
+self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k.startsWith('focus-reader-ipad-') && k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',e=>{
  if(e.request.method!=='GET')return;
  e.respondWith(caches.match(e.request).then(hit=>hit||fetch(e.request).then(r=>{
